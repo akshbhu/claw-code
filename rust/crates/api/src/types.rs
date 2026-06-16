@@ -124,6 +124,7 @@ pub struct MessageResponse {
     pub kind: String,
     pub role: String,
     pub content: Vec<OutputContentBlock>,
+    #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub stop_reason: Option<String>,

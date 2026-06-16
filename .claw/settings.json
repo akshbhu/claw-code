@@ -1,0 +1,7 @@
+{
+  "hooks": {
+    "PostToolUseFailure": [
+      "echo '[hook] Tool call failed — model should respond in plain text, not retry'"
+    ]
+  }
+}

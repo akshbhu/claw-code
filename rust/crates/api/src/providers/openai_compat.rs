@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -97,6 +98,10 @@ pub struct OpenAiCompatClient {
 impl OpenAiCompatClient {
     const fn config(&self) -> OpenAiCompatConfig {
         self.config
+    }
+
+    pub fn is_ollama_base_url(base_url: &str) -> bool {
+        base_url.contains("11434") || base_url.contains("ollama") 
     }
 
     #[must_use]
@@ -201,12 +206,21 @@ impl OpenAiCompatClient {
         request: &MessageRequest,
     ) -> Result<MessageStream, ApiError> {
         preflight_message_request(request)?;
+
+        // Ollama rejects streaming requests with tool calls; fall back to a
+        // non-streaming request and replay the response as synthetic events.
+        if Self::is_ollama_base_url(&self.base_url) {
+            let msg = self.send_message(request).await?;
+            return Ok(MessageStream::from_response(msg));
+        }
+
         let response = self
             .send_with_retry(&request.clone().with_streaming())
             .await?;
         Ok(MessageStream {
             request_id: request_id_from_headers(response.headers()),
-            response,
+            buffered: None,
+            response: Some(response),
             parser: OpenAiSseParser::with_context(self.config.provider_name, request.model.clone()),
             pending: VecDeque::new(),
             done: false,
@@ -218,25 +232,52 @@ impl OpenAiCompatClient {
         &self,
         request: &MessageRequest,
     ) -> Result<reqwest::Response, ApiError> {
+
+
+
         let mut attempts = 0;
 
         let last_error = loop {
             attempts += 1;
-            let retryable_error = match self.send_raw_request(request).await {
-                Ok(response) => match expect_success(response).await {
-                    Ok(response) => return Ok(response),
-                    Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => error,
-                    Err(error) => return Err(error),
-                },
-                Err(error) if error.is_retryable() && attempts <= self.max_retries + 1 => error,
-                Err(error) => return Err(error),
+
+
+
+            let raw = self.send_raw_request(request).await;
+
+
+            let response = match raw {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("❌ send_raw_request error: {:?}", e);
+                    if e.is_retryable() && attempts <= self.max_retries + 1 {
+                        continue;
+                    }
+                    return Err(e);
+                }
             };
 
-            if attempts > self.max_retries {
-                break retryable_error;
-            }
 
-            tokio::time::sleep(self.jittered_backoff_for_attempt(attempts)?).await;
+            let checked = expect_success(response).await;
+
+
+            match checked {
+                Ok(ok) => {
+
+                    return Ok(ok);
+                }
+                Err(error) => {
+
+
+                    if error.is_retryable() && attempts <= self.max_retries + 1 {
+                        let sleep = self.jittered_backoff_for_attempt(attempts)?;
+                        println!("⏳ retrying after {:?}", sleep);
+                        tokio::time::sleep(sleep).await;
+                        continue;
+                    }
+
+                    return Err(error);
+                }
+            }
         };
 
         Err(ApiError::RetriesExhausted {
@@ -249,15 +290,43 @@ impl OpenAiCompatClient {
         &self,
         request: &MessageRequest,
     ) -> Result<reqwest::Response, ApiError> {
+
+
+
         let request_url = chat_completions_endpoint(&self.base_url);
-        self.http
+
+
+        let mut payload = build_chat_completion_request(request, self.config());
+
+
+        if Self::is_ollama_base_url(&self.base_url) {
+
+
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove("stream_options");
+                obj.remove("reasoning_effort");
+                obj.insert("stream".to_string(), serde_json::json!(false));
+            }
+        }
+
+
+
+        let res = self
+            .http
             .post(&request_url)
             .header("content-type", "application/json")
             .bearer_auth(&self.api_key)
-            .json(&build_chat_completion_request(request, self.config()))
+            .json(&payload)
             .send()
             .await
-            .map_err(ApiError::from)
+            .map_err(|e| {
+                println!("❌ HTTP error: {:?}", e);
+                ApiError::from(e)
+            })?;
+
+
+
+        Ok(res)
     }
 
     fn backoff_for_attempt(&self, attempt: u32) -> Result<Duration, ApiError> {
@@ -341,7 +410,11 @@ impl Provider for OpenAiCompatClient {
 #[derive(Debug)]
 pub struct MessageStream {
     request_id: Option<String>,
-    response: reqwest::Response,
+    // When Some, we are in buffered mode (Ollama non-streaming fallback):
+    // all events are pre-computed and we just drain this queue.
+    buffered: Option<VecDeque<StreamEvent>>,
+    // SSE streaming fields (used when buffered is None):
+    response: Option<reqwest::Response>,
     parser: OpenAiSseParser,
     pending: VecDeque<StreamEvent>,
     done: bool,
@@ -349,12 +422,94 @@ pub struct MessageStream {
 }
 
 impl MessageStream {
+    /// Build a `MessageStream` that replays a pre-computed `MessageResponse`
+    /// as a sequence of `StreamEvent`s. Used for Ollama (non-streaming).
+    fn from_response(msg: MessageResponse) -> Self {
+        let mut events: VecDeque<StreamEvent> = VecDeque::new();
+
+        events.push_back(StreamEvent::MessageStart(MessageStartEvent {
+            message: MessageResponse {
+                content: Vec::new(),
+                ..msg.clone()
+            },
+        }));
+
+        let mut block_index: u32 = 0;
+        for block in &msg.content {
+            match block {
+                OutputContentBlock::Text { text } => {
+                    events.push_back(StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+                        index: block_index,
+                        content_block: OutputContentBlock::Text {
+                            text: String::new(),
+                        },
+                    }));
+                    events.push_back(StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+                        index: block_index,
+                        delta: ContentBlockDelta::TextDelta { text: text.clone() },
+                    }));
+                    events.push_back(StreamEvent::ContentBlockStop(ContentBlockStopEvent {
+                        index: block_index,
+                    }));
+                }
+                OutputContentBlock::ToolUse { id, name, input } => {
+                    events.push_back(StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+                        index: block_index,
+                        content_block: OutputContentBlock::ToolUse {
+                            id: id.clone(),
+                            name: name.clone(),
+                            input: json!({}),
+                        },
+                    }));
+                    events.push_back(StreamEvent::ContentBlockDelta(ContentBlockDeltaEvent {
+                        index: block_index,
+                        delta: ContentBlockDelta::InputJsonDelta {
+                            partial_json: input.to_string(),
+                        },
+                    }));
+                    events.push_back(StreamEvent::ContentBlockStop(ContentBlockStopEvent {
+                        index: block_index,
+                    }));
+                }
+                // Thinking/RedactedThinking are not produced by OpenAI-compat backends; skip.
+                OutputContentBlock::Thinking { .. } | OutputContentBlock::RedactedThinking { .. } => {
+                    continue;
+                }
+            }
+            block_index += 1;
+        }
+
+        events.push_back(StreamEvent::MessageDelta(MessageDeltaEvent {
+            delta: MessageDelta {
+                stop_reason: msg.stop_reason.clone(),
+                stop_sequence: None,
+            },
+            usage: msg.usage.clone(),
+        }));
+        events.push_back(StreamEvent::MessageStop(MessageStopEvent {}));
+
+        Self {
+            request_id: msg.request_id.clone(),
+            buffered: Some(events),
+            response: None,
+            parser: OpenAiSseParser::default(),
+            pending: VecDeque::new(),
+            done: true,
+            state: StreamState::new(msg.model.clone()),
+        }
+    }
+
     #[must_use]
     pub fn request_id(&self) -> Option<&str> {
         self.request_id.as_deref()
     }
 
     pub async fn next_event(&mut self) -> Result<Option<StreamEvent>, ApiError> {
+        // Buffered mode: drain pre-computed events (Ollama non-streaming path).
+        if let Some(buf) = &mut self.buffered {
+            return Ok(buf.pop_front());
+        }
+
         loop {
             if let Some(event) = self.pending.pop_front() {
                 return Ok(Some(event));
@@ -368,7 +523,8 @@ impl MessageStream {
                 return Ok(None);
             }
 
-            match self.response.chunk().await? {
+            let response = self.response.as_mut().expect("response must be set in SSE mode");
+            match response.chunk().await? {
                 Some(chunk) => {
                     for parsed in self.parser.push(&chunk)? {
                         self.pending.extend(self.state.ingest_chunk(parsed)?);
@@ -887,6 +1043,22 @@ fn translate_message(message: &InputMessage) -> Vec<Value> {
                     InputContentBlock::ToolResult { .. } => {}
                 }
             }
+            // Text-mode tool call promotion (Ollama/qwen quirk): if the assistant
+            // stored the tool call as a plain JSON string in a Text block (because
+            // the model didn't use the tool_calls wire format), promote it to a
+            // proper tool_calls entry so sanitize_tool_message_pairing keeps the
+            // paired tool-result message and the model sees the result.
+            if tool_calls.is_empty() {
+                if let Some((name, arguments)) = extract_text_mode_tool_call(&text) {
+                    let id = format!("tool_text_{}", &name);
+                    tool_calls.push(json!({
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": arguments }
+                    }));
+                    text.clear();
+                }
+            }
             if text.is_empty() && tool_calls.is_empty() {
                 Vec::new()
             } else {
@@ -894,8 +1066,6 @@ fn translate_message(message: &InputMessage) -> Vec<Value> {
                     "role": "assistant",
                     "content": (!text.is_empty()).then_some(text),
                 });
-                // Only include tool_calls when non-empty: some providers reject
-                // assistant messages with an explicit empty tool_calls array.
                 if !tool_calls.is_empty() {
                     msg["tool_calls"] = json!(tool_calls);
                 }
@@ -1063,6 +1233,39 @@ fn should_request_stream_usage(config: OpenAiCompatConfig) -> bool {
     matches!(config.provider_name, "OpenAI")
 }
 
+/// Some local models (e.g. qwen2.5-coder via Ollama) emit tool calls as a
+/// plain JSON string in `content` instead of using the `tool_calls` array,
+/// with `finish_reason: "stop"` rather than `"tool_calls"`. Detect this and
+/// promote the content to a proper tool call so the agentic loop fires.
+fn extract_text_mode_tool_call(content: &str) -> Option<(String, String)> {
+    // Strip markdown code fences (```json ... ``` or ``` ... ```)
+    let stripped = content.trim();
+    let stripped = if stripped.starts_with("```") {
+        let after_fence = stripped.trim_start_matches('`');
+        // skip optional language tag (e.g. "json\n")
+        let after_lang = after_fence
+            .find('\n')
+            .map_or(after_fence, |i| &after_fence[i + 1..]);
+        after_lang.trim_end_matches('`').trim()
+    } else {
+        stripped
+    };
+    let v: Value = serde_json::from_str(stripped).ok()?;
+    let name = v.get("name").and_then(Value::as_str)?.to_string();
+    // Accept either "arguments" or "parameters" key.
+    let args = v
+        .get("arguments")
+        .or_else(|| v.get("parameters"))
+        .cloned()
+        .unwrap_or(json!({}));
+    let args_str = if args.is_string() {
+        args.as_str().unwrap().to_string()
+    } else {
+        args.to_string()
+    };
+    Some((name, args_str))
+}
+
 fn normalize_response(
     model: &str,
     response: ChatCompletionResponse,
@@ -1075,9 +1278,38 @@ fn normalize_response(
             "chat completion response missing choices",
         ))?;
     let mut content = Vec::new();
-    if let Some(text) = choice.message.content.filter(|value| !value.is_empty()) {
-        content.push(OutputContentBlock::Text { text });
+
+    // If the model returned structured tool_calls, use them directly.
+    // Otherwise check if content is a text-mode tool call (Ollama/qwen quirk).
+    let mut text_mode_tool_call = false;
+    if choice.message.tool_calls.is_empty() {
+        if let Some(text) = choice.message.content.as_deref().filter(|s| !s.is_empty()) {
+            // LOG
+            if let Ok(log_path) = std::env::var("CLAW_DEBUG_LOG") {
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                    let _ = writeln!(f, "[CLAW][NORMALIZE] content={}", &text.chars().take(200).collect::<String>());
+                    let _ = writeln!(f, "[CLAW][NORMALIZE] extract_result={:?}", extract_text_mode_tool_call(text));
+                }
+            }
+            if let Some((name, arguments)) = extract_text_mode_tool_call(text) {
+                text_mode_tool_call = true;
+                content.push(OutputContentBlock::ToolUse {
+                    id: format!("tool_text_{name}"),
+                    name,
+                    input: parse_tool_arguments(&arguments),
+                });
+            } else {
+                content.push(OutputContentBlock::Text {
+                    text: text.to_string(),
+                });
+            }
+        }
+    } else {
+        if let Some(text) = choice.message.content.filter(|value| !value.is_empty()) {
+            content.push(OutputContentBlock::Text { text });
+        }
     }
+
     for tool_call in choice.message.tool_calls {
         content.push(OutputContentBlock::ToolUse {
             id: tool_call.id,
@@ -1086,15 +1318,19 @@ fn normalize_response(
         });
     }
 
+    let stop_reason = if text_mode_tool_call {
+        Some("tool_use".to_string())
+    } else {
+        choice.finish_reason.map(|value| normalize_finish_reason(&value))
+    };
+
     Ok(MessageResponse {
         id: response.id,
         kind: "message".to_string(),
         role: choice.message.role,
         content,
         model: response.model.if_empty_then(model.to_string()),
-        stop_reason: choice
-            .finish_reason
-            .map(|value| normalize_finish_reason(&value)),
+        stop_reason,
         stop_sequence: None,
         usage: Usage {
             input_tokens: response

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
+use std::io::Write;
 
 use serde_json::{Map, Value};
 use telemetry::SessionTracer;
@@ -353,6 +354,7 @@ where
                 system_prompt: self.system_prompt.clone(),
                 messages: self.session.messages.clone(),
             };
+
             let events = match self.api_client.stream(request) {
                 Ok(events) => events,
                 Err(error) => {
@@ -360,6 +362,8 @@ where
                     return Err(error);
                 }
             };
+
+
             let (assistant_message, usage, turn_prompt_cache_events) =
                 match build_assistant_message(events) {
                     Ok(result) => result,
@@ -382,6 +386,7 @@ where
                     _ => None,
                 })
                 .collect::<Vec<_>>();
+
             self.record_assistant_iteration(
                 iterations,
                 &assistant_message,
@@ -447,11 +452,32 @@ where
                 let result_message = match permission_outcome {
                     PermissionOutcome::Allow => {
                         self.record_tool_started(iterations, &tool_name);
+                        // LOG: permission allowed, executing tool
+                        if let Ok(log_path) = std::env::var("CLAW_DEBUG_LOG") {
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                                let _ = writeln!(f,
+                                    "[CLAW][PERMISSION] tool={} decision=ALLOW input={}",
+                                    tool_name,
+                                    effective_input.chars().take(200).collect::<String>()
+                                );
+                            }
+                        }
                         let (mut output, mut is_error) =
                             match self.tool_executor.execute(&tool_name, &effective_input) {
                                 Ok(output) => (output, false),
                                 Err(error) => (error.to_string(), true),
                             };
+                        // LOG: tool result
+                        if let Ok(log_path) = std::env::var("CLAW_DEBUG_LOG") {
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                                let _ = writeln!(f,
+                                    "[CLAW][TOOL_RESULT] tool={} is_error={} output={}",
+                                    tool_name,
+                                    is_error,
+                                    output.chars().take(300).collect::<String>()
+                                );
+                            }
+                        }
                         output = merge_hook_feedback(pre_hook_result.messages(), output, false);
 
                         let post_hook_result = if is_error {
@@ -484,12 +510,23 @@ where
 
                         ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
                     }
-                    PermissionOutcome::Deny { reason } => ConversationMessage::tool_result(
-                        tool_use_id,
-                        tool_name,
-                        merge_hook_feedback(pre_hook_result.messages(), reason, true),
-                        true,
-                    ),
+                    PermissionOutcome::Deny { reason } => {
+                        // LOG: permission denied
+                        if let Ok(log_path) = std::env::var("CLAW_DEBUG_LOG") {
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                                let _ = writeln!(f,
+                                    "[CLAW][PERMISSION] tool={} decision=DENY reason={}",
+                                    tool_name, reason
+                                );
+                            }
+                        }
+                        ConversationMessage::tool_result(
+                            tool_use_id,
+                            tool_name,
+                            merge_hook_feedback(pre_hook_result.messages(), reason, true),
+                            true,
+                        )
+                    },
                 };
                 self.session
                     .push_message(result_message.clone())
@@ -498,6 +535,7 @@ where
                 tool_results.push(result_message);
             }
         }
+
 
         let auto_compaction = self.maybe_auto_compact();
 

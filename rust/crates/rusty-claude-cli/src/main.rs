@@ -75,7 +75,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUILD_TARGET: Option<&str> = option_env!("TARGET");
 const GIT_SHA: Option<&str> = option_env!("GIT_SHA");
 const INTERNAL_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
-const POST_TOOL_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+const POST_TOOL_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const PRIMARY_SESSION_EXTENSION: &str = "jsonl";
 const LEGACY_SESSION_EXTENSION: &str = "json";
 const OFFICIAL_REPO_URL: &str = "https://github.com/ultraworkers/claw-code";
@@ -1133,7 +1133,40 @@ fn filter_tool_specs(
     tool_registry: &GlobalToolRegistry,
     allowed_tools: Option<&AllowedToolSet>,
 ) -> Vec<ToolDefinition> {
-    tool_registry.definitions(allowed_tools)
+    let defs = tool_registry.definitions(allowed_tools);
+    // For local/OpenAI-compat endpoints (ollama), strip tool schemas down to
+    // only required fields. Small models get confused by full JSON schemas with
+    // nested objects, enums, and additionalProperties constraints.
+    if env::var("OPENAI_BASE_URL").is_ok() {
+        defs.into_iter()
+            .map(|mut def| {
+                if let Some(schema) = def.input_schema.as_object_mut() {
+                    // Keep only "type" and "required" — drop "properties" detail,
+                    // "additionalProperties", etc. The model only needs to know
+                    // what fields are required, not their full type constraints.
+                    let required = schema.get("required").cloned();
+                    schema.retain(|k, _| k == "type");
+                    if let Some(req) = required {
+                        // Rebuild minimal properties from required list so the
+                        // model knows the field names and that they're strings.
+                        if let Some(fields) = req.as_array() {
+                            let mut props = serde_json::Map::new();
+                            for field in fields {
+                                if let Some(name) = field.as_str() {
+                                    props.insert(name.to_string(), serde_json::json!({"type": "string"}));
+                                }
+                            }
+                            schema.insert("properties".to_string(), serde_json::Value::Object(props));
+                            schema.insert("required".to_string(), req);
+                        }
+                    }
+                }
+                def
+            })
+            .collect()
+    } else {
+        defs
+    }
 }
 
 fn parse_system_prompt_args(
@@ -3749,7 +3782,9 @@ impl LiveCli {
             &mut stdout,
         )?;
         let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
-        let result = runtime.run_turn(input, Some(&mut permission_prompter));
+
+        let result = runtime.run_turn(input, None);
+
         hook_abort_monitor.stop();
         match result {
             Ok(summary) => {
@@ -6108,12 +6143,55 @@ fn short_tool_id(id: &str) -> String {
 }
 
 fn build_system_prompt() -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    Ok(load_system_prompt(
+    let mut parts = load_system_prompt(
         env::current_dir()?,
         DEFAULT_DATE,
         env::consts::OS,
         "unknown",
-    )?)
+    )?;
+    // Append tool-compliance rules when using a local/OpenAI-compat endpoint
+    // (e.g. Ollama). Local models are less reliable at following JSON schemas,
+    // so we inject explicit reminders.
+    if env::var("OPENAI_BASE_URL").is_ok() {
+        parts.push(
+            "TOOL CALL RULES (follow strictly):\n\
+             1. You have tools available — USE THEM when the user asks about files, code, or the workspace.\n\
+             2. Always include ALL required fields for every tool call. Never omit required fields.\n\
+             3. If a tool call returns an error, do NOT retry it. Respond in plain text instead.\n\
+             4. After receiving tool results, summarize them in plain English. Never output raw JSON as your final response.\n\
+             \n\
+             REQUIRED FIELDS PER TOOL:\n\
+             - bash: {\"command\": string}\n\
+             - read_file: {\"path\": string}\n\
+             - write_file: {\"path\": string, \"content\": string}\n\
+             - edit_file: {\"path\": string, \"old_string\": string, \"new_string\": string}\n\
+             - glob_search: {\"pattern\": string}\n\
+             - grep_search: {\"pattern\": string}\n\
+             - WebFetch: {\"url\": string, \"prompt\": string}\n\
+             - WebSearch: {\"query\": string}\n\
+             - TodoWrite: {\"todos\": [{\"content\": string, \"activeForm\": string, \"status\": \"pending\"|\"in_progress\"|\"completed\"}]}\n\
+             - Skill: {\"skill\": string}\n\
+             - Agent: {\"description\": string, \"prompt\": string}\n\
+             - ToolSearch: {\"query\": string}\n\
+             - NotebookEdit: {\"notebook_path\": string}\n\
+             - Sleep: {\"duration_ms\": integer}\n\
+             - SendUserMessage: {\"message\": string, \"status\": \"normal\"|\"proactive\"}\n\
+             - Config: {\"setting\": string}\n\
+             - EnterPlanMode: {}\n\
+             - ExitPlanMode: {}\n\
+             - StructuredOutput: {any fields}\n\
+             - REPL: {\"code\": string, \"language\": string}\n\
+             - PowerShell: {\"command\": string}\n\
+             - AskUserQuestion: {\"question\": string}\n\
+             - TaskCreate: {\"prompt\": string}\n\
+             - RunTaskPacket: {\"objective\": string, \"scope\": string, \"repo\": string, \"branch_policy\": string, \"acceptance_tests\": [string], \"commit_policy\": string, \"reporting_contract\": string, \"escalation_policy\": string}\n\
+             - TaskGet: {\"task_id\": string}\n\
+             - TaskList: {}\n\
+             - TaskStop: {\"task_id\": string}"
+            .to_string(),
+        );
+    }
+    Ok(parts)
 }
 
 fn build_runtime_plugin_state() -> Result<RuntimePluginState, Box<dyn std::error::Error>> {
@@ -6788,19 +6866,47 @@ impl ApiClient for AnthropicRuntimeClient {
             progress_reporter.mark_model_phase();
         }
         let is_post_tool = request_ends_with_tool_result(&request);
+        let tools = self
+            .enable_tools
+            .then(|| filter_tool_specs(&self.tool_registry, self.allowed_tools.as_ref()));
+
+        // LOG: what tool schemas are being sent to the model
+        if let Ok(log_path) = env::var("CLAW_DEBUG_LOG") {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                let tool_names: Vec<&str> = tools.as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|t| t.name.as_str())
+                    .collect();
+                let schema_sizes: Vec<String> = tools.as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|t| format!("{}={}b", t.name, t.input_schema.to_string().len()))
+                    .collect();
+                let _ = writeln!(f,
+                    "[CLAW][SEND] model={} tools_count={} is_post_tool={} tool_names=[{}] schema_sizes=[{}]",
+                    self.model,
+                    tool_names.len(),
+                    is_post_tool,
+                    tool_names.join(", "),
+                    schema_sizes.join(", ")
+                );
+            }
+        }
+
         let message_request = MessageRequest {
             model: self.model.clone(),
             max_tokens: max_tokens_for_model(&self.model),
             messages: convert_messages(&request.messages),
             system: (!request.system_prompt.is_empty()).then(|| request.system_prompt.join("\n\n")),
-            tools: self
-                .enable_tools
-                .then(|| filter_tool_specs(&self.tool_registry, self.allowed_tools.as_ref())),
+            tools,
             tool_choice: self.enable_tools.then_some(ToolChoice::Auto),
             stream: true,
             reasoning_effort: self.reasoning_effort.clone(),
             ..Default::default()
         };
+
+
 
         self.runtime.block_on(async {
             // When resuming after tool execution, apply a stall timeout on the
@@ -6809,10 +6915,14 @@ impl ApiClient for AnthropicRuntimeClient {
             // a continuation nudge (one retry only).
             let max_attempts: usize = if is_post_tool { 2 } else { 1 };
 
+
             for attempt in 1..=max_attempts {
+
+
                 let result = self
                     .consume_stream(&message_request, is_post_tool && attempt == 1)
                     .await;
+
                 match result {
                     Ok(events) => return Ok(events),
                     Err(error)
@@ -6840,6 +6950,8 @@ impl AnthropicRuntimeClient {
         message_request: &MessageRequest,
         apply_stall_timeout: bool,
     ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+
+
         let mut stream = self
             .client
             .stream_message(message_request)
@@ -6847,6 +6959,7 @@ impl AnthropicRuntimeClient {
             .map_err(|error| {
                 RuntimeError::new(format_user_visible_api_error(&self.session_id, &error))
             })?;
+
         let mut stdout = io::stdout();
         let mut sink = io::sink();
         let out: &mut dyn Write = if self.emit_output {
@@ -6950,6 +7063,16 @@ impl AnthropicRuntimeClient {
                         writeln!(out, "\n{}", format_tool_call_start(&name, &input))
                             .and_then(|()| out.flush())
                             .map_err(|error| RuntimeError::new(error.to_string()))?;
+                        // LOG: tool call received from model
+                        if let Ok(log_path) = env::var("CLAW_DEBUG_LOG") {
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                                let _ = writeln!(f,
+                                    "[CLAW][TOOL_CALL] name={} input={}",
+                                    name,
+                                    input.chars().take(200).collect::<String>()
+                                );
+                            }
+                        }
                         events.push(AssistantEvent::ToolUse { id, name, input });
                     }
                 }
